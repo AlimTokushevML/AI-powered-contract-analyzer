@@ -1,10 +1,12 @@
 import type { Metadata } from "next";
 import localFont from "next/font/local";
-import "./globals.css";
+import "./global.css";
 import { Header } from "@/components/header";
 import { ReactQueryProvider } from "@/providers/tanstack/react-query-provider";
 import { Toaster } from "@/components/ui/sonner";
 import { ModalProvider } from "@/providers/modals/modal-providers";
+
+
 
 const geistSans = localFont({
   src: "./fonts/GeistVF.woff",

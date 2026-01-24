@@ -17,12 +17,15 @@ import contractsRoute from "./routes/contracts";
 import paymentsRoute from "./routes/payments";
 import { handleWebhook } from "./controllers/payment.controller";
 
+
 const app = express();
 
 mongoose
   .connect(process.env.MONGODB_URI!)
   .then(() => console.log("Connected to MongoDB"))
   .catch((err) => console.error(err));
+
+  
 
 app.use(
   cors({

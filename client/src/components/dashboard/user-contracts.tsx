@@ -32,7 +32,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "../ui/dropdown-menu";
-import { MoreHorizontal } from "lucide-react";
+import { AlertTriangle, MoreHorizontal, Sparkles } from "lucide-react";
 import Link from "next/link";
 import {
   AlertDialog,
@@ -47,7 +47,7 @@ import {
 } from "@/components/ui/alert-dialog";
 
 export default function UserContracts() {
-  const { data: contracts } = useQuery<ContractAnalysis[]>({
+  const { data: contracts } = useQuery<any[]>({
     queryKey: ["user-contracts"],
     queryFn: () => fetchUserContracts(),
   });
@@ -55,55 +55,118 @@ export default function UserContracts() {
   const [sorting, setSorting] = useState<SortingState>([]);
   const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
 
-  const contractTypeColors: { [key: string]: string } = {
-    Employment: "bg-blue-100 text-blue-800 hover:bg-blue-200",
-    "Non-Disclosure Agreement":
-      "bg-green-100 text-green-800 hover:bg-green-200",
-    Sales: "bg-yellow-100 text-yellow-800 hover:bg-yellow-200",
-    Lease: "bg-emerald-100 text-emerald-800 hover:bg-emerald-200",
-    Services: "bg-pink-100 text-pink-800 hover:bg-pink-200",
+  const verdictColors: { [key: string]: string } = {
+    "Strong Lead": "bg-green-100 text-green-800 hover:bg-green-200",
+    Invest: "bg-green-100 text-green-800 hover:bg-green-200",
+    Track: "bg-yellow-100 text-yellow-800 hover:bg-yellow-200",
+    Monitor: "bg-yellow-100 text-yellow-800 hover:bg-yellow-200",
+    Pass: "bg-red-100 text-red-800 hover:bg-red-200",
+  };
+
+  const sectorColors: { [key: string]: string } = {
+    FinTech: "bg-blue-100 text-blue-800 hover:bg-blue-200",
+    HealthTech: "bg-green-100 text-green-800 hover:bg-green-200",
+    SaaS: "bg-purple-100 text-purple-800 hover:bg-purple-200",
+    "E-commerce": "bg-yellow-100 text-yellow-800 hover:bg-yellow-200",
+    DeepTech: "bg-indigo-100 text-indigo-800 hover:bg-indigo-200",
     Other: "bg-gray-100 text-gray-800 hover:bg-gray-200",
   };
 
-  const columns: ColumnDef<ContractAnalysis>[] = [
+  const columns: ColumnDef<any>[] = [
     {
-      accessorKey: "_id",
+      accessorKey: "overview.companyName",
       header: () => {
-        return <Button variant="ghost">Contract ID</Button>;
+        return <Button variant="ghost">Company</Button>;
       },
       cell: ({ row }) => (
-        <div className="font-medium">{row.getValue<string>("_id")}</div>
+        <div className="font-medium">
+          {row.original.overview?.companyName || row.original._id.substring(0, 8)}
+        </div>
       ),
     },
     {
-      accessorKey: "overallScore",
+      accessorKey: "overview.sector",
+      header: "Sector",
+      cell: ({ row }) => {
+        const sector = row.original.overview?.sector || "Other";
+        const colorClass = sectorColors[sector] || sectorColors["Other"];
+        return (
+          <Badge className={cn("rounded-md", colorClass)}>{sector}</Badge>
+        );
+      },
+    },
+    {
+      accessorKey: "verdict",
       header: () => {
-        return <Button variant="ghost">Overall Score</Button>;
+        return <Button variant="ghost">Verdict</Button>;
       },
       cell: ({ row }) => {
-        const score = parseFloat(row.getValue("overallScore"));
-        const scoreColorClass = score > 75
-          ? "bg-green-100 text-green-800"
-          : score < 50
-          ? "bg-red-100 text-red-800"
-          : "bg-yellow-100 text-yellow-800";
-        
+        const verdict = row.getValue("verdict") as string;
+        const colorClass = verdictColors[verdict] || verdictColors["Pass"];
         return (
-          <Badge className={cn("rounded-md", scoreColorClass)}>
-            {score.toFixed(2)} Overall Score
+          <Badge className={cn("rounded-md font-semibold", colorClass)}>
+            {verdict}
           </Badge>
         );
       },
     },
     {
-      accessorKey: "contractType",
-      header: "Contract Type",
+      accessorKey: "overallScore",
+      header: () => {
+        return <Button variant="ghost">Score</Button>;
+      },
       cell: ({ row }) => {
-        const contractType = row.getValue("contractType") as string;
-        const colorClass =
-          contractTypeColors[contractType] || contractTypeColors["Other"];
+        const score = parseFloat(row.getValue("overallScore") || "0");
+        const scoreColorClass =
+          score > 70
+            ? "bg-green-100 text-green-800"
+            : score < 50
+            ? "bg-red-100 text-red-800"
+            : "bg-yellow-100 text-yellow-800";
+
         return (
-          <Badge className={cn("rounded-md", colorClass)}>{contractType}</Badge>
+          <Badge className={cn("rounded-md", scoreColorClass)}>
+            {score.toFixed(0)}/100
+          </Badge>
+        );
+      },
+    },
+    {
+      accessorKey: "fundAlignment.score",
+      header: "Fund Fit",
+      cell: ({ row }) => {
+        const score = row.original.fundAlignment?.score || 0;
+        const scoreColorClass =
+          score >= 7
+            ? "bg-green-100 text-green-800"
+            : score < 5
+            ? "bg-red-100 text-red-800"
+            : "bg-yellow-100 text-yellow-800";
+
+        return (
+          <Badge className={cn("rounded-md", scoreColorClass)}>
+            {score}/10
+          </Badge>
+        );
+      },
+    },
+    {
+      accessorKey: "dataQualityScore",
+      header: "Data Quality",
+      cell: ({ row }) => {
+        const score = row.getValue("dataQualityScore") as number || 0;
+        const missingCount = row.original.missingCriticalInfo?.length || 0;
+        
+        return (
+          <div className="flex items-center gap-2">
+            <Badge variant="outline">{score}%</Badge>
+            {missingCount > 0 && (
+              <Badge variant="destructive" className="flex items-center gap-1">
+                <AlertTriangle className="size-3" />
+                {missingCount}
+              </Badge>
+            )}
+          </div>
         );
       },
     },
@@ -123,14 +186,14 @@ export default function UserContracts() {
             <DropdownMenuContent align="end">
               <DropdownMenuItem>
                 <Link href={`/dashboard/contract/${contract._id}`}>
-                  View Details
+                  View Analysis
                 </Link>
               </DropdownMenuItem>
               <DropdownMenuSeparator />
               <AlertDialog>
                 <AlertDialogTrigger asChild>
                   <DropdownMenuItem onSelect={(e) => e.preventDefault()}>
-                    <span className="text-destructive">Delete Contract</span>
+                    <span className="text-destructive">Delete Analysis</span>
                   </DropdownMenuItem>
                 </AlertDialogTrigger>
                 <AlertDialogContent>
@@ -140,7 +203,7 @@ export default function UserContracts() {
                     </AlertDialogTitle>
                     <AlertDialogDescription>
                       This action cannot be undone. This will permanently delete
-                      your contract and remove your data from our servers.
+                      this pitch deck analysis and remove your data from our servers.
                     </AlertDialogDescription>
                   </AlertDialogHeader>
                   <AlertDialogFooter>
@@ -168,36 +231,55 @@ export default function UserContracts() {
     },
   });
 
-  const totalContracts = contracts?.length || 0;
+  const totalDecks = contracts?.length || 0;
   const averageScore =
-    totalContracts > 0
+    totalDecks > 0
       ? (contracts?.reduce(
           (sum, contract) => sum + (contract.overallScore ?? 0),
           0
-        ) ?? 0) / totalContracts
+        ) ?? 0) / totalDecks
       : 0;
 
-  const highRiskContracts =
-    contracts?.filter((contract) =>
-      contract.risks.some((risk) => risk.severity === "high")
+  const investableDecks =
+    contracts?.filter((contract) => 
+      contract.verdict === "Invest" || contract.verdict === "Strong Lead"
+    ).length ?? 0;
+
+  const highRiskDecks =
+    contracts?.filter(
+      (contract) =>
+        contract.risks?.tier1 && contract.risks.tier1.length > 0
     ).length ?? 0;
 
   return (
     <div className="container mx-auto p-6 space-y-8">
+      {/* Header - Simplified with only Analyze button */}
       <div className="flex justify-between items-center">
-        <h1 className="text-3xl font-bold">Your Contracts</h1>
-        <Button onClick={() => setIsUploadModalOpen(true)}>New Contract</Button>
+        <div>
+          <h1 className="text-3xl font-bold">Pitch Deck Analysis</h1>
+          <p className="text-gray-600 mt-1">
+            VC-grade startup evaluation
+          </p>
+        </div>
+        <Button  
+      onClick={() => setIsUploadModalOpen(true)}
+      className="bg-black hover:bg-gray-900 text-white"
+      >
+      <Sparkles className="mr-2 size-4" />
+       Analyze New Deck
+        </Button>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+      {/* Stats Cards */}
+      <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
         <Card>
           <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
             <CardTitle className="text-sm font-medium">
-              Total Contracts
+              Total Analyzed
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold">{totalContracts}</div>
+            <div className="text-2xl font-bold">{totalDecks}</div>
           </CardContent>
         </Card>
         <Card>
@@ -207,21 +289,32 @@ export default function UserContracts() {
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold">{averageScore.toFixed(2)}</div>
+            <div className="text-2xl font-bold">{averageScore.toFixed(0)}/100</div>
           </CardContent>
         </Card>
         <Card>
           <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
             <CardTitle className="text-sm font-medium">
-              High Risk Contracts
+              Strong Leads
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold">{highRiskContracts}</div>
+            <div className="text-2xl font-bold text-green-600">{investableDecks}</div>
+          </CardContent>
+        </Card>
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+            <CardTitle className="text-sm font-medium">
+              High Risk (Tier 1)
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <div className="text-2xl font-bold text-red-600">{highRiskDecks}</div>
           </CardContent>
         </Card>
       </div>
 
+      {/* Table */}
       <div className="rounded-md border">
         <Table>
           <TableHeader>
@@ -265,13 +358,15 @@ export default function UserContracts() {
                   colSpan={columns.length}
                   className="h-24 text-center"
                 >
-                  No results.
+                  No pitch decks analyzed yet. Upload one to get started!
                 </TableCell>
               </TableRow>
             )}
           </TableBody>
         </Table>
       </div>
+      
+      {/* Pagination */}
       <div className="flex items-center justify-end space-x-2 py-4">
         <Button
           variant="outline"
@@ -290,6 +385,8 @@ export default function UserContracts() {
           Next
         </Button>
       </div>
+      
+      {/* Upload Modal */}
       <UploadModal
         isOpen={isUploadModalOpen}
         onClose={() => setIsUploadModalOpen(false)}
@@ -299,7 +396,9 @@ export default function UserContracts() {
   );
 }
 
-async function fetchUserContracts(): Promise<ContractAnalysis[]> {
+async function fetchUserContracts(): Promise<any[]> {
   const response = await api.get("/contracts/user-contracts");
   return response.data;
 }
+
+

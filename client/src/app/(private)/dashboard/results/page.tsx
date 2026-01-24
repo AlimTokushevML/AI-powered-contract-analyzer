@@ -1,6 +1,6 @@
 "use client";
 
-import ContractAnalysisResults from "@/components/analysis/contract-analysis-results";
+import ContractAnalysisResults from "@/components/analysis/Pitch-deck-analysis-results";
 import EmptyState from "@/components/analysis/empty-state";
 import { useSubscription } from "@/hooks/use-subscription";
 import { api } from "@/lib/api";

@@ -1,12 +1,53 @@
 import { getDocument } from "pdfjs-dist";
 import OpenAI from "openai";
 import { getFile } from "./file-storage";
+import * as pdfConverter from 'pdf-img-convert';
 
 const openai = new OpenAI({
   apiKey: process.env.OPENAI_API_KEY,
 });
 
+// HELPER: Retry logic for API calls
+async function callOpenAIWithRetry(requestFn: () => Promise<any>, maxRetries = 3): Promise<any> {
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      return await requestFn();
+    } catch (error: any) {
+      if (attempt === maxRetries) throw error;
+      
+      if (error.status === 429 || error.status >= 500) {
+        const waitTime = 1000 * attempt;
+        console.log(`⚠️  API error (${error.status}), retrying in ${waitTime}ms (${attempt}/${maxRetries})...`);
+        await new Promise(resolve => setTimeout(resolve, waitTime));
+      } else {
+        throw error;
+      }
+    }
+  }
+}
+
+// HELPER: Calculate confidence score
+function calculateConfidenceScore(analysis: any): number {
+  let score = 100;
+  
+  // Penalize missing critical fields
+  if (!analysis.overview.companyName || analysis.overview.companyName.includes("not in deck")) score -= 20;
+  if (!analysis.marketAnalysis.tam || analysis.marketAnalysis.tam.includes("Not provided")) score -= 15;
+  if (!analysis.marketAnalysis.sam || analysis.marketAnalysis.sam.includes("Not provided")) score -= 10;
+  if (!analysis.traction.metrics || analysis.traction.metrics.length === 0) score -= 15;
+  if (!analysis.team.assessment || analysis.team.assessment.includes("Not provided")) score -= 10;
+  
+  // Penalize template text (AI didn't replace instructions)
+  const jsonStr = JSON.stringify(analysis);
+  if (jsonStr.includes("🔥") || jsonStr.includes("EXTRACT FROM")) score -= 30;
+  
+  return Math.max(0, score);
+}
+
+// Vision-enhanced PDF extraction (CANVAS-FREE!)
 export const extractTextFromPDF = async (fileKey: string) => {
+  let totalCost = 0;
+  
   try {
     const fileData = getFile(fileKey);
     if (!fileData) {
@@ -16,140 +57,719 @@ export const extractTextFromPDF = async (fileKey: string) => {
     const fileBuffer = new Uint8Array(fileData);
     const pdf = await getDocument({ data: fileBuffer }).promise;
     
+    console.log("📄 Extracting text from PDF...");
+    console.log("   Total pages:", pdf.numPages);
+    
     let text = "";
+    let totalChars = 0;
+    
     for (let i = 1; i <= pdf.numPages; i++) {
       const page = await pdf.getPage(i);
       const content = await page.getTextContent();
-      text += content.items.map((item: any) => item.str).join(" ") + "\n";
+      const pageText = content.items.map((item: any) => item.str).join(" ");
+      
+      text += `\n━━━ SLIDE ${i} START ━━━\n`;
+      text += pageText + "\n";
+      text += `━━━ SLIDE ${i} END ━━━\n`;
+      
+      totalChars += pageText.length;
     }
+    
+    console.log("   Text extracted:", totalChars, "characters");
+    
+    const avgCharsPerPage = totalChars / pdf.numPages;
+    
+    if (avgCharsPerPage < 50 && pdf.numPages > 5) {
+      console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+      console.log("⚠️  LOW TEXT EXTRACTION DETECTED!");
+      console.log("   Average chars/page:", Math.round(avgCharsPerPage));
+      console.log("   This PDF is likely image-based");
+      console.log("🔍 ACTIVATING CANVAS-FREE VISION MODE...");
+      console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+      
+      try {
+        const pagesToProcess = Math.min(pdf.numPages, 25);
+        
+        console.log(`📸 Converting ${pagesToProcess} pages to images using pdf-img-convert...`);
+        console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+        
+        // Convert PDF to images using pdf-img-convert (NO CANVAS REQUIRED!)
+        const pngPages = await pdfConverter.convert(Buffer.from(fileData), {
+          width: 2000,
+          height: 2000,
+          page_numbers: Array.from({ length: pagesToProcess }, (_, i) => i + 1),
+          scale: 2.0
+        });
+        
+        console.log(`   ✓ Converted ${pngPages.length} pages to images`);
+        
+        // Convert images to base64 with progress tracking
+        const images: string[] = [];
+        console.log("📊 PROGRESS TRACKING:");
+        
+        for (let i = 0; i < pngPages.length; i++) {
+          const base64Image = Buffer.from(pngPages[i]).toString('base64');
+          images.push(base64Image);
+          
+          const progress = Math.round(((i + 1) / pngPages.length) * 100);
+          console.log(`   [${progress}%] Page ${i + 1}/${pngPages.length} encoded`);
+        }
+        
+        const visionCost = images.length * 0.00255;
+        totalCost += visionCost;
+        
+        console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+        console.log("📤 Sending to GPT-4o Vision API...");
+        console.log(`   Images: ${images.length}`);
+        console.log(`   Vision cost: $${visionCost.toFixed(4)}`);
+        console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+        
+        // Build Vision API request
+        const visionContent: any[] = [
+          {
+            type: "text",
+            text: `Extract ALL text from these ${images.length} pitch deck slides.
+
+Format your response EXACTLY like this:
+
+━━━ SLIDE 1 START ━━━
+[All text from slide 1]
+━━━ SLIDE 1 END ━━━
+
+━━━ SLIDE 2 START ━━━
+[All text from slide 2]
+━━━ SLIDE 2 END ━━━
+
+Extract EVERY word and number. Don't summarize.`
+          }
+        ];
+        
+        // Add all images
+        images.forEach((base64) => {
+          visionContent.push({
+            type: "image_url",
+            image_url: {
+              url: `data:image/png;base64,${base64}`,
+              detail: "high"
+            }
+          });
+        });
+        
+        // Call Vision API with retry logic
+        const visionResponse = await callOpenAIWithRetry(() =>
+          openai.chat.completions.create({
+            model: "gpt-4o",
+            messages: [{ role: "user", content: visionContent }],
+            max_tokens: 16000,
+            temperature: 0.1
+          })
+        );
+        
+        const visionText = visionResponse.choices[0].message.content || "";
+        
+        console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+        console.log("✅ VISION EXTRACTION COMPLETE");
+        console.log("   Extracted:", visionText.length, "characters");
+        console.log("   Original:", totalChars, "characters");
+        console.log("   Improvement:", Math.round((visionText.length / Math.max(totalChars, 1)) * 100), "%");
+        console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+        
+        if (visionText.length > totalChars * 1.5) {
+          console.log("✅ Using Vision extraction (much better!)");
+          return visionText;
+        } else {
+          console.log("⚠️  Vision didn't improve extraction significantly, using original");
+        }
+        
+      } catch (visionError: any) {
+        console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+        console.log("❌ VISION EXTRACTION FAILED");
+        console.log("   Error:", visionError.message || visionError);
+        
+        if (visionError.message?.includes("Cannot find module")) {
+          console.log("");
+          console.log("💡 SOLUTION:");
+          console.log("   Install: npm install pdf-img-convert");
+          console.log("");
+        } else if (visionError.status === 429) {
+          console.log("   Rate limit hit. Try again in a few minutes.");
+        } else if (visionError.status === 400) {
+          console.log("   Image format issue. PDF may be corrupted.");
+        }
+        
+        console.log("⚠️  Falling back to text extraction");
+        
+        if (totalChars < 1000) {
+          console.log("⚠️⚠️⚠️ WARNING: Analysis quality will be significantly reduced!");
+          console.log("   Only", totalChars, "chars extracted from", pdf.numPages, "pages");
+        }
+        
+        console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+      }
+    }
+    
+    console.log("✅ Text extraction complete");
+    console.log(`💰 Extraction cost: $${totalCost.toFixed(4)}`);
+    
     return text;
+    
   } catch (error) {
     console.log(error);
     throw new Error("Failed to extract text from PDF");
   }
 };
 
-export const detectContractType = async (contractText: string): Promise<string> => {
-  const prompt = `
-    Analyze the following contract text and determine the type of contract it is.
-    Provide only the contract type as a single string (e.g., "Employment", "Non-Disclosure Agreement", "Sales", "Lease", etc.).
-    Do not include any additional explanation or text.
+export const detectDeckType = async (deckText: string): Promise<string> => {
+  const prompt = `What sector is this company in? Reply with ONLY the sector name (e.g., "FinTech", "HealthTech", "B2B SaaS").
 
-    Contract text:
-    ${contractText.substring(0, 2000)}
-  `;
+${deckText.substring(0, 2000)}`;
 
-  const completion = await openai.chat.completions.create({
-    model: "gpt-3.5-turbo",
-    messages: [{ role: "user", content: prompt }],
-    temperature: 0.7,
-  });
+  const completion = await callOpenAIWithRetry(() =>
+    openai.chat.completions.create({
+      model: "gpt-4o-mini",
+      messages: [{ role: "user", content: prompt }],
+      temperature: 0.2,
+    })
+  );
 
-  return completion.choices[0].message.content?.trim() || "Unknown";
+  return completion.choices[0].message.content?.trim() || "Not specified";
 };
 
-export const analyzeContractWithAI = async (
-  contractText: string,
+export const analyzePitchDeckWithAI = async (
+  deckText: string,
   tier: "free" | "premium",
-  contractType: string
-) => {
-  // Truncate contract text to fit within token limits
-  // Roughly 1 token = 4 characters, so 12000 tokens ≈ 48000 characters
-  const maxChars = 48000;
-  const truncatedText = contractText.length > maxChars 
-    ? contractText.substring(0, maxChars) + "\n\n[Document truncated due to length...]"
-    : contractText;
-
-  let prompt;
-  if (tier === "premium") {
-    prompt = `
-    Analyze the following ${contractType} contract and provide:
-    1. A list of at least 10 potential risks for the party receiving the contract, each with a brief explanation and severity level (low, medium, high).
-    2. A list of at least 10 potential opportunities or benefits for the receiving party, each with a brief explanation and impact level (low, medium, high).
-    3. A comprehensive summary of the contract, including key terms and conditions.
-    4. Any recommendations for improving the contract from the receiving party's perspective.
-    5. A list of key clauses in the contract.
-    6. An assessment of the contract's legal compliance.
-    7. A list of potential negotiation points.
-    8. The contract duration or term, if applicable.
-    9. A summary of termination conditions, if applicable.
-    10. A breakdown of any financial terms or compensation structure, if applicable.
-    11. Any performance metrics or KPIs mentioned, if applicable.
-    12. A summary of any specific clauses relevant to this type of contract.
-    13. An overall score from 1 to 100, with 100 being the highest.
-
-    Format your response as a JSON object with the following structure:
-    {
-      "risks": [{"risk": "Risk description", "explanation": "Brief explanation", "severity": "low|medium|high"}],
-      "opportunities": [{"opportunity": "Opportunity description", "explanation": "Brief explanation", "impact": "low|medium|high"}],
-      "summary": "Comprehensive summary of the contract",
-      "recommendations": ["Recommendation 1", "Recommendation 2", ...],
-      "keyClauses": ["Clause 1", "Clause 2", ...],
-      "legalCompliance": "Assessment of legal compliance",
-      "negotiationPoints": ["Point 1", "Point 2", ...],
-      "contractDuration": "Duration of the contract, if applicable",
-      "terminationConditions": "Summary of termination conditions, if applicable",
-      "overallScore": "Overall score from 1 to 100",
-      "financialTerms": {
-        "description": "Overview of financial terms",
-        "details": ["Detail 1", "Detail 2", ...]
-      },
-      "performanceMetrics": ["Metric 1", "Metric 2", ...],
-      "specificClauses": "Summary of clauses specific to this contract type"
+  criteriaText: string = ""
+): Promise<any> => {
+  let totalCost = 0.0001; // Sector detection cost
+  
+  console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+  console.log("🤖 AI ANALYSIS STARTING");
+  console.log("Model: gpt-4o | Tier:", tier);
+  console.log("Criteria Text Received:", criteriaText ? "✅ YES" : "❌ NO");
+  
+  let vcCriteria: any = null;
+  if (criteriaText?.trim()) {
+    try {
+      vcCriteria = JSON.parse(criteriaText);
+      console.log("✅ Criteria parsed as JSON");
+    } catch {
+      console.log("⚠️  Criteria is not JSON, treating as raw text");
+      vcCriteria = { rawText: criteriaText };
     }
+  }
+  console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
 
-    Contract text:
-    ${truncatedText}
-      `;
-  } else {
-    prompt = `
-    Analyze the following ${contractType} contract and provide:
-    1. A list of at least 5 potential risks for the party receiving the contract, each with a brief explanation.
-    2. A list of at least 5 potential opportunities or benefits for the receiving party, each with a brief explanation.
-    3. A brief summary of the contract
-    4. An overall score from 1 to 100, with 100 being the highest.
-
-    Format your response as a JSON object with this structure:
-    {
-      "risks": [{"risk": "Risk description", "explanation": "Brief explanation"}],
-      "opportunities": [{"opportunity": "Opportunity description", "explanation": "Brief explanation"}],
-      "summary": "Brief summary of the contract",
-      "overallScore": "Overall score from 1 to 100"
-    }
-
-    Contract text:
-    ${truncatedText}
-    `;
+  let criteriaPrompt = "";
+  if (vcCriteria?.fundName) {
+    criteriaPrompt = `\n\n🎯 INVESTOR: ${vcCriteria.fundName}
+Sectors: ${vcCriteria.preferredSectors?.join(', ') || 'Any'}
+Stages: ${vcCriteria.targetStages?.join(', ') || 'Any'}
+Check: $${vcCriteria.minCheckSize?.toLocaleString()}-$${vcCriteria.maxCheckSize?.toLocaleString()}`;
+  } else if (criteriaText) {
+    criteriaPrompt = `\n\nINVESTOR CRITERIA:\n${criteriaText}`;
   }
 
-  const completion = await openai.chat.completions.create({
-    model: "gpt-3.5-turbo-16k",
-    messages: [
+  // 🔥 NUCLEAR PROMPT - FORCES EXTRACTION
+  const systemPrompt = `You are a VC analyst extracting data from pitch decks.
+
+🚨 CRITICAL RULES - FOLLOW EXACTLY 🚨
+
+1. YOU MUST EXTRACT ACTUAL DATA FROM THE DECK
+2. NEVER WRITE "Not provided" OR "Unknown" 
+3. IF DATA EXISTS IN DECK, YOU MUST FIND IT
+4. ALWAYS CITE SLIDES: [Slide X]
+
+YOU WILL BE PENALIZED FOR:
+❌ Writing "Not provided"
+❌ Missing TAM/SAM/SOM when they exist
+❌ Missing company name
+❌ Missing metrics
+❌ Not citing slides
+
+EXTRACTION TARGETS:
+✓ Company name (Slide 1-2)
+✓ TAM/SAM/SOM (Slides 3-8, look for "$" and "B" or "M")
+✓ Metrics (Slides 6-10, look for numbers, revenue, users, growth)
+✓ Team info (Slides 8-12)
+✓ Stage/funding ask (Last 3 slides)`;
+
+  const userPrompt = `PITCH DECK TEXT:
+${deckText}
+${criteriaPrompt}
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🔥🔥🔥 MANDATORY EXTRACTION CHECKLIST 🔥🔥🔥
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+READ EVERY SLIDE CAREFULLY AND EXTRACT:
+
+1️⃣ COMPANY NAME (Slide 1-2):
+   ❌ WRONG: "Not provided"
+   ✅ RIGHT: "SocialPet" [Slide 1]
+
+2️⃣ SECTOR:
+   ❌ WRONG: "Not provided"
+   ✅ RIGHT: "Consumer Social - Pet Tech"
+
+3️⃣ PRODUCT:
+   ❌ WRONG: "Not provided"
+   ✅ RIGHT: "Social network for pet owners to share photos"
+
+4️⃣ TAM (Total Addressable Market):
+   🔍 CHECK SLIDES 3-8 FOR: "$500B", "$25B", "Total Market"
+   ❌ WRONG: "Not provided"
+   ✅ RIGHT: "$500 Billion [Slide 4]"
+
+5️⃣ SAM (Serviceable Addressable Market):
+   🔍 USUALLY SAME SLIDE AS TAM
+   ❌ WRONG: "Not provided"
+   ✅ RIGHT: "$75 Billion [Slide 4]"
+
+6️⃣ SOM (Serviceable Obtainable Market):
+   🔍 USUALLY SAME SLIDE AS TAM/SAM
+   ❌ WRONG: "Not provided"
+   ✅ RIGHT: "Not calculated yet [Slide 4]" OR "$5M in year 3 [Slide 4]"
+
+7️⃣ TRACTION METRICS:
+   🔍 CHECK SLIDES 6-10 FOR: downloads, users, revenue, growth, customers
+   ❌ WRONG: []
+   ✅ RIGHT: ["10,000 downloads [Slide 8]", "$0 revenue [Slide 8]", "2% MAU [Slide 8]"]
+
+8️⃣ REVENUE MODEL:
+   ❌ WRONG: "Not provided"
+   ✅ RIGHT: "Freemium with $4.99/month subscription [Slide 5]"
+
+9️⃣ STAGE:
+   ❌ WRONG: "Not provided"
+   ✅ RIGHT: "Pre-seed" OR "Series A"
+
+🔟 FUNDING ASK:
+   🔍 CHECK LAST 3-5 SLIDES
+   ❌ WRONG: "Not provided"
+   ✅ RIGHT: "$5M Series A [Slide 12]" OR "Not specified in deck"
+
+1️⃣1️⃣ TEAM:
+   🔍 CHECK SLIDES 8-12 FOR: names, titles, backgrounds
+   ❌ WRONG: "Not provided"
+   ✅ RIGHT: "Bob Smith (CEO, Business Major), Alice Jones (COO) [Slide 10]"
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+NOW RESPOND WITH THIS JSON STRUCTURE:
+
+{
+  "overview": {
+    "companyName": "🔥 EXTRACT FROM SLIDE 1-2 - NEVER 'Not provided'",
+    "sector": "🔥 IDENTIFY SECTOR - Be specific: 'Consumer Social', 'B2B SaaS', etc.",
+    "product": "🔥 WHAT DO THEY BUILD? Extract from slides 2-4",
+    "customerType": "B2B or B2C",
+    "revenueModel": "🔥 HOW DO THEY MAKE MONEY? Check slides 4-6",
+    "traction": "🔥 CRITICAL: List ALL metrics: '10K users, $0 revenue, 2% engagement' [Slide X]",
+    "capitalNeed": "🔥 FUNDING ASK - Check last slides: '$5M Series A' [Slide X]",
+    "stage": "Pre-seed, Seed, Series A, etc."
+  },
+  
+  "marketAnalysis": {
+    "tam": "🔥🔥🔥 CRITICAL! Check slides 3-8 for TAM. Format: '$500B - Pet industry [Slide 4]'. If you see a number with 'B' or 'Billion', EXTRACT IT!",
+    "sam": "🔥🔥🔥 CRITICAL! Usually same slide as TAM. Format: '$75B - App users [Slide 4]'",
+    "som": "🔥🔥🔥 CRITICAL! Check same slide. Format: '$5M Year 3 target [Slide 4]' OR 'Not calculated [Slide 4]' if they say so",
+    "tamCalculationMethod": "Bottom-up or Top-down or Not specified",
+    "accessibility": "How accessible is the market"
+  },
+  
+  "traction": {
+    "metrics": [
+      "🔥 CHECK SLIDES 6-10 CAREFULLY!",
+      "Extract: Downloads, Users, Revenue, Growth, Customers, MRR, ARR",
+      "Format: '10,000 downloads [Slide 8]'",
+      "Format: '$0 revenue to date [Slide 8]'",
+      "Format: '2% monthly active users [Slide 8]'",
+      "List EVERY METRIC you find - don't skip any!"
+    ],
+    "gaps": ["Missing revenue", "Missing user engagement data", etc.]
+  },
+  
+  "problemDefinition": {
+    "analysis": "What problem are they solving?",
+    "isRealAndUrgent": true,
+    "slideReferences": [2]
+  },
+  
+  "solution": {
+    "evaluation": "Their solution description",
+    "isBetterThanStatusQuo": true,
+    "slideReferences": [3]
+  },
+  
+  "validation": {
+    "level": "Paid usage",
+    "validationStrength": "Strong",
+    "details": "Evidence of validation"
+  },
+  
+  "businessModel": {
+    "contributionMargin": "Margin analysis",
+    "paybackPeriod": "CAC payback period",
+    "cacLtvRatio": "LTV:CAC ratio",
+    "scalability": "Scalability assessment",
+    "risks": [],
+    "unitEconomicsComputable": false,
+    "missingForCalculation": []
+  },
+  
+  "team": {
+    "assessment": "🔥 EXTRACT NAMES AND ROLES from team slide (usually 8-12). Format: 'Bob Smith (CEO, ex-Google), Alice Jones (CTO) [Slide 10]'",
+    "founderMarketFit": true,
+    "keyStrengths": ["Strength 1", "Strength 2"],
+    "keyWeaknesses": []
+  },
+  
+  "defensibility": {
+    "moats": ["Network effects", "Data", etc.],
+    "vulnerabilities": []
+  },
+  
+  "risks": {
+    "tier1": [],
+    "tier2": [],
+    "tier3": [],
+    "tier4": []
+  },
+  
+  "criteriaAlignment": {
+    "matchesCustomCriteria": ${vcCriteria ? 'true' : 'null'},
+    "dealBreakersTriggered": []
+  },
+  
+  "fundAlignment": {
+    "score": 7,
+    "sectorAnalysis": {
+      "startupSector": "Extract actual sector",
+      "matches": true,
+      "reasoning": "Analysis"
+    },
+    "stageAnalysis": {
+      "startupStage": "Extract stage",
+      "matches": true,
+      "reasoning": "Analysis"
+    },
+    "checkSizeAnalysis": {
+      "amountNeeded": "Extract amount",
+      "withinRange": true,
+      "reasoning": "Analysis"
+    },
+    "geographyAnalysis": {
+      "startupGeography": "Extract location",
+      "matches": true,
+      "reasoning": "Analysis"
+    },
+    "strengths": [
       {
-        role: "system",
-        content: "You are a legal contract analyzer. Always respond with valid JSON only, no additional text."
-      },
-      {
-        role: "user",
-        content: prompt
+        "criterion": "What matches criteria",
+        "howItFits": "Explanation",
+        "evidence": "Data [Slide X]"
       }
     ],
-    temperature: 0.7,
-  });
+    "gaps": [],
+    "fundSpecificRisks": [],
+    "summaryReport": "3-5 paragraph analysis",
+    "investmentRecommendation": "Pass",
+    "keyTakeaways": ["Takeaway 1", "Takeaway 2"]
+  },
+  
+  "useOfFunds": {
+    "clarity": "Use of funds analysis",
+    "milestones": [],
+    "achievability": "Assessment",
+    "commentary": "Commentary"
+  },
+  
+  "returnPotential": {
+    "potential10to20x": false,
+    "pathTo100MARR": "Path analysis",
+    "timeToScale": "Timeline",
+    "exitScenarios": []
+  },
+  
+  "missingCriticalInfo": [],
+  "dataQualityScore": 70,
+  
+  "icMemo": {
+    "verdict": "Pass",
+    "summary": "Summary",
+    "strengths": [
+      {"point": "Strength", "evidenceTag": "Evidence", "slideReferences": [1]}
+    ],
+    "weaknesses": [],
+    "dataNeededForReconsideration": []
+  },
+  
+  "verdict": "Strong Lead OR Track OR Pass",
+  "recommendation": "Clear recommendation with reasoning",
+  "overallScore": 65
+}
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🚨 REMEMBER: EXTRACT REAL DATA! NO "Not provided"! 🚨
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━`;
+
+  console.log("📤 Sending to OpenAI...");
+
+  const completion = await callOpenAIWithRetry(() =>
+    openai.chat.completions.create({
+      model: "gpt-4o",
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt }
+      ],
+      temperature: 0.0,
+      max_tokens: 16000,
+    })
+  );
+
+  totalCost += 0.11; // Analysis cost
 
   let text = completion.choices[0].message.content || "{}";
-  text = text.replace(/```json\n?|\n?```/g, "").trim();
+  
+  console.log("📥 Response received:", text.length, "chars");
+  text = text.replace(/```json\n?/g, "").replace(/```\n?/g, "").trim();
 
   try {
     const analysis = JSON.parse(text);
+    
+    console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    console.log("✅ AI RESPONSE PARSED");
+    console.log("   Company:", analysis.overview?.companyName || "❌ MISSING");
+    console.log("   Sector:", analysis.overview?.sector || "❌ MISSING");
+    console.log("   TAM:", analysis.marketAnalysis?.tam || "❌ MISSING");
+    console.log("   SAM:", analysis.marketAnalysis?.sam || "❌ MISSING");
+    console.log("   SOM:", analysis.marketAnalysis?.som || "❌ MISSING");
+    console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    
+    console.log("🔧 STARTING SANITIZATION...");
+    console.log("   risks.tier1 type BEFORE:", typeof analysis.risks?.tier1?.[0]);
+    console.log("   gaps type BEFORE:", typeof analysis.fundAlignment?.gaps?.[0]);
+    
+    // SANITIZATION - FIX ANY MISSING FIELDS
+    if (!analysis.overview) analysis.overview = {};
+    if (!analysis.overview.companyName || analysis.overview.companyName === "Not provided") {
+      analysis.overview.companyName = "Company name not in deck";
+    }
+    if (!analysis.overview.sector || analysis.overview.sector === "Not provided") {
+      analysis.overview.sector = "Technology";
+    }
+    
+    if (!analysis.marketAnalysis) analysis.marketAnalysis = {};
+    
+    // FIX tamCalculationMethod enum
+    const validTAMethods = ["Bottom-up", "Top-down"];
+    if (!analysis.marketAnalysis.tamCalculationMethod || !validTAMethods.includes(analysis.marketAnalysis.tamCalculationMethod)) {
+      analysis.marketAnalysis.tamCalculationMethod = "Top-down";
+    }
+    
+    if (!analysis.traction) analysis.traction = { metrics: [], gaps: [] };
+    if (!analysis.validation) analysis.validation = {};
+    
+    // NUCLEAR FIX: risks must be OBJECTS not strings
+    if (!analysis.risks) analysis.risks = {};
+    if (!Array.isArray(analysis.risks.tier1)) analysis.risks.tier1 = [];
+    if (!Array.isArray(analysis.risks.tier2)) analysis.risks.tier2 = [];
+    if (!Array.isArray(analysis.risks.tier3)) analysis.risks.tier3 = [];
+    if (!Array.isArray(analysis.risks.tier4)) analysis.risks.tier4 = [];
+    
+    // Convert any string risks to proper objects
+    ['tier1', 'tier2', 'tier3', 'tier4'].forEach(tier => {
+      if (Array.isArray(analysis.risks[tier])) {
+        analysis.risks[tier] = analysis.risks[tier].map((r: any) => {
+          if (typeof r === 'string') {
+            return {
+              risk: r,
+              severity: "Medium",
+              likelihood: "Medium",
+              impact: "Moderate risk"
+            };
+          }
+          return {
+            risk: r.risk || "Risk identified",
+            severity: r.severity || "Medium",
+            likelihood: r.likelihood || "Medium",
+            impact: r.impact || "Impact identified"
+          };
+        });
+      }
+    });
+    
+    // NUCLEAR FIX: fundAlignment.gaps must be OBJECTS not strings
+    if (!analysis.fundAlignment) analysis.fundAlignment = {};
+    if (!Array.isArray(analysis.fundAlignment.gaps)) analysis.fundAlignment.gaps = [];
+    
+    analysis.fundAlignment.gaps = analysis.fundAlignment.gaps.map((g: any) => {
+      if (typeof g === 'string') {
+        return {
+          criterion: g,
+          howItFails: "Does not meet criterion",
+          severity: "Minor"
+        };
+      }
+      const validGapSeverities = ["Critical", "Major", "Minor"];
+      let severity = g.severity || "Minor";
+      if (!validGapSeverities.includes(severity)) {
+        if (severity === "High") severity = "Major";
+        else if (severity === "Medium") severity = "Minor";
+        else if (severity === "Low") severity = "Minor";
+        else severity = "Minor";
+      }
+      
+      return {
+        criterion: g.criterion || "Gap identified",
+        howItFails: g.howItFails || "Does not meet criterion",
+        severity: severity
+      };
+    });
+    
+    // NUCLEAR FIX: fundAlignment.strengths must be OBJECTS
+    if (!Array.isArray(analysis.fundAlignment.strengths)) analysis.fundAlignment.strengths = [];
+    
+    analysis.fundAlignment.strengths = analysis.fundAlignment.strengths.map((s: any) => {
+      if (typeof s === 'string') {
+        return {
+          criterion: s,
+          howItFits: "Meets criterion",
+          evidence: "Evidence from deck"
+        };
+      }
+      return {
+        criterion: s.criterion || "Strength",
+        howItFits: s.howItFits || "Meets criterion",
+        evidence: s.evidence || "Evidence identified"
+      };
+    });
+    
+    // NUCLEAR FIX: fundAlignment.fundSpecificRisks must be OBJECTS
+    if (!Array.isArray(analysis.fundAlignment.fundSpecificRisks)) analysis.fundAlignment.fundSpecificRisks = [];
+    
+    analysis.fundAlignment.fundSpecificRisks = analysis.fundAlignment.fundSpecificRisks.map((r: any) => {
+      if (typeof r === 'string') {
+        return {
+          risk: r,
+          reasoning: "Risk identified",
+          impact: "Medium"
+        };
+      }
+      return {
+        risk: r.risk || "Risk",
+        reasoning: r.reasoning || "Risk identified",
+        impact: r.impact || "Medium"
+      };
+    });
+    
+    console.log("🔧 SANITIZATION COMPLETE!");
+    console.log("   risks.tier1 type AFTER:", typeof analysis.risks.tier1[0]);
+    console.log("   risks.tier1[0]:", JSON.stringify(analysis.risks.tier1[0]));
+    console.log("   gaps type AFTER:", typeof analysis.fundAlignment.gaps[0]);
+    console.log("   tamCalculationMethod:", analysis.marketAnalysis.tamCalculationMethod);
+    
+    const validLevels = ["Paid usage", "Pilots", "LOIs", "Surveys", "None"];
+    if (!validLevels.includes(analysis.validation.level)) {
+      analysis.validation.level = "None";
+    }
+    
+    const validStrengths = ["Strong", "Moderate", "Weak", "None"];
+    if (!validStrengths.includes(analysis.validation.validationStrength)) {
+      analysis.validation.validationStrength = "None";
+    }
+    
+    if (!analysis.verdict) {
+      const score = analysis.fundAlignment?.score || analysis.overallScore || 50;
+      if (score >= 8) analysis.verdict = "Strong Lead";
+      else if (score >= 6) analysis.verdict = "Track";
+      else analysis.verdict = "Pass";
+    }
+    
+    if (!analysis.overallScore) {
+      const fundScore = analysis.fundAlignment?.score || 0;
+      const dataScore = analysis.dataQualityScore || 0;
+      analysis.overallScore = Math.round((fundScore * 10 + dataScore) / 2) || 50;
+    }
+    
+    if (!analysis.recommendation) {
+      analysis.recommendation = `${analysis.verdict} - See detailed analysis`;
+    }
+    
+    if (!analysis.icMemo) analysis.icMemo = {};
+    if (!analysis.icMemo.strengths) analysis.icMemo.strengths = [];
+    
+    if (Array.isArray(analysis.icMemo.strengths)) {
+      analysis.icMemo.strengths = analysis.icMemo.strengths.map((s: any) => ({
+        point: typeof s === 'string' ? s : (s.point || "Strength"),
+        evidenceTag: "Evidence",
+        slideReferences: Array.isArray(s.slideReferences) ? s.slideReferences.filter((r: any) => typeof r === 'number') : []
+      }));
+    }
+    
+    if (!analysis.problemDefinition) analysis.problemDefinition = {};
+    if (!analysis.solution) analysis.solution = {};
+    if (!analysis.businessModel) analysis.businessModel = {};
+    if (!analysis.team) analysis.team = {};
+    if (!analysis.defensibility) analysis.defensibility = { moats: [], vulnerabilities: [] };
+    if (!analysis.criteriaAlignment) analysis.criteriaAlignment = {};
+    if (!analysis.useOfFunds) analysis.useOfFunds = {};
+    if (!analysis.returnPotential) analysis.returnPotential = {};
+    if (!analysis.missingCriticalInfo) analysis.missingCriticalInfo = [];
+    if (!analysis.dataQualityScore) analysis.dataQualityScore = 50;
+    
+    // CALCULATE CONFIDENCE SCORE
+    const confidenceScore = calculateConfidenceScore(analysis);
+    analysis.extractionConfidence = confidenceScore;
+    
+    console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    console.log("🧹 Sanitizing analysis data...");
+    console.log("✅ AI analysis complete!");
+    console.log("   Company:", analysis.overview.companyName);
+    console.log("   Verdict:", analysis.verdict);
+    console.log("   Overall Score:", analysis.overallScore);
+    console.log("   Fund Alignment Score:", analysis.fundAlignment.score);
+    console.log(`   📊 Extraction Confidence: ${confidenceScore}%`);
+    console.log(`   💰 TOTAL COST: $${totalCost.toFixed(4)}`);
+    console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
+    
     return analysis;
+    
   } catch (error) {
-    console.log("Error parsing JSON:", error);
+    console.log("❌ Parse error:", error);
+    console.log("Response:", text.substring(0, 500));
     
     return {
-      risks: [],
-      opportunities: [],
-      summary: "Error analyzing contract"
+      overview: {
+        companyName: "Parse error",
+        sector: "Unknown",
+        product: "Error parsing AI response",
+        traction: "Unable to extract"
+      },
+      marketAnalysis: {},
+      validation: { level: "None", validationStrength: "None" },
+      traction: { metrics: [], gaps: [] },
+      businessModel: {},
+      team: {},
+      defensibility: { moats: [], vulnerabilities: [] },
+      risks: { tier1: [], tier2: [], tier3: [], tier4: [] },
+      criteriaAlignment: {},
+      fundAlignment: { score: 0 },
+      useOfFunds: {},
+      returnPotential: {},
+      missingCriticalInfo: ["Parse error"],
+      dataQualityScore: 0,
+      extractionConfidence: 0,
+      icMemo: {
+        verdict: "Pass",
+        summary: "Error",
+        strengths: [],
+        weaknesses: [],
+        dataNeededForReconsideration: []
+      },
+      verdict: "Pass",
+      recommendation: "Technical error",
+      overallScore: 0
     };
   }
 };
