@@ -48,3 +48,7 @@ uploads/
 # Cache
 .cache/
 .parcel-cache/
+
+# Next.js build cache
+.next/
+client/.next/
